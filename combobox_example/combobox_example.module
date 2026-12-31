@@ -1,0 +1,244 @@
+<?php
+/**
+ * @file
+ * A demonstration form for the Combobox element. Also used by the tests.
+ */
+
+/**
+ * Implements hook_menu().
+ */
+function combobox_example_menu() {
+  $items['admin/config/development/combobox-example'] = array(
+    'title' => 'Combobox example',
+    'description' => 'Try the Combobox form element.',
+    'page callback' => 'backdrop_get_form',
+    'page arguments' => array('combobox_example_form'),
+    'access arguments' => array('administer site configuration'),
+  );
+  return $items;
+}
+
+/**
+ * Form builder: one combobox of each style, plus a long list.
+ *
+ * @param array $form
+ *   The form.
+ * @param array $form_state
+ *   The form state.
+ *
+ * @return array
+ *   The form.
+ */
+function combobox_example_form(array $form, array &$form_state) {
+  $form['help'] = array(
+    '#markup' => '<p>' . t('Type part of an entry and press Enter: the one entry it can mean is taken. Down or Alt+Down / F4 opens the list.') . '</p>',
+  );
+  $form['greeting'] = array(
+    '#type' => 'combobox',
+    '#title' => t('Greeting (list style)'),
+    '#description' => t('Must be one of the entries. The value is the option key.'),
+    '#options' => array(
+      'hello' => 'Hello',
+      'goodbye' => 'Goodbye',
+      'hi' => 'Hi there',
+    ),
+    '#default_value' => 'goodbye',
+  );
+  $form['town'] = array(
+    '#type' => 'combobox',
+    '#title' => t('Town (combo style)'),
+    '#description' => t('A town not in the list is accepted as new. The value is the text.'),
+    '#combobox_style' => 'combo',
+    '#options' => backdrop_map_assoc(array(
+      'Barnsley',
+      'Doncaster',
+      'Rotherham',
+      'Rothwell',
+      'Sheffield',
+      'Wakefield',
+    )),
+  );
+  $years = range((int) date('Y'), 1952);
+  $form['year'] = array(
+    '#type' => 'combobox',
+    '#title' => t('Year (list style, long list)'),
+    '#options' => backdrop_map_assoc($years),
+    '#size' => 8,
+  );
+  combobox_example_cascade($form, $form_state);
+
+  $form['submit'] = array(
+    '#type' => 'submit',
+    '#value' => t('Show values'),
+  );
+  return $form;
+}
+
+/**
+ * Adds the cascade demo: Year, then Month for that year, then the weeks.
+ *
+ * Each choice rebuilds what follows it through #ajax, the way a VFP form
+ * requeries the next combo in InteractiveChange. When a box changes, what
+ * follows is cleared, so a month from the old year never lingers. The weeks
+ * (at most five Fridays) are a plain row of links, each filtering the page
+ * by that date through the query string.
+ *
+ * @param array $form
+ *   The form, to which a 'cascade' fieldset is added.
+ * @param array $form_state
+ *   The form state.
+ */
+function combobox_example_cascade(array &$form, array &$form_state) {
+  $trigger = isset($form_state['triggering_element']['#name']) ? $form_state['triggering_element']['#name'] : '';
+  if ($trigger == 'c_year') {
+    unset($form_state['input']['c_month'], $form_state['input']['c_week']);
+  }
+  elseif ($trigger == 'c_month') {
+    unset($form_state['input']['c_week']);
+  }
+  // A week link carries year, month and week in the query string, so the
+  // page opens on that choice: the week date is the filter.
+  $query = backdrop_get_query_parameters();
+  // Anything but a listed year, a real month or a real date is ignored.
+  $years = range((int) date('Y'), 2020);
+  $query = array_filter($query, 'is_string') + array(
+    'year' => '',
+    'month' => '',
+    'week' => '',
+  );
+  $query_year = in_array($query['year'], array_map('strval', $years), TRUE) ? (int) $query['year'] : '';
+  $query_month = in_array($query['month'], array_map('strval', range(1, 12)), TRUE) ? (int) $query['month'] : '';
+  $query_week = '';
+  if (preg_match('/^(\d{4})-(\d{2})-(\d{2})$/D', $query['week'], $date) && checkdate((int) $date[2], (int) $date[3], (int) $date[1])) {
+    $query_week = $query['week'];
+  }
+
+  $year = isset($form_state['values']['c_year']) ? $form_state['values']['c_year'] : $query_year;
+  if (isset($form_state['values']['c_month'])) {
+    $month = $trigger != 'c_year' ? $form_state['values']['c_month'] : '';
+  }
+  else {
+    $month = $query_month;
+  }
+
+  $form['cascade'] = array(
+    '#type' => 'fieldset',
+    '#title' => t('Cascade: Year, Month, then the weeks'),
+    '#description' => t('Months list only the chosen year; the weeks are the Fridays of the chosen month, each a link that filters by that date.'),
+  );
+  $form['cascade']['c_year'] = array(
+    '#type' => 'combobox',
+    '#title' => t('Year'),
+    '#options' => backdrop_map_assoc($years),
+    '#default_value' => $query_year,
+    '#size' => 8,
+    '#ajax' => array(
+      'callback' => 'combobox_example_cascade_ajax',
+      'wrapper' => 'combobox-example-months',
+    ),
+    '#limit_validation_errors' => array(array('c_year')),
+  );
+
+  $months = array();
+  if ($year !== '' && is_numeric($year)) {
+    $last = ($year == date('Y')) ? (int) date('n') : 12;
+    for ($m = 1; $m <= $last; $m++) {
+      $months[$m] = date('F', mktime(0, 0, 0, $m, 1, (int) $year));
+    }
+  }
+  $form['cascade']['months'] = array(
+    '#type' => 'container',
+    '#attributes' => array('id' => 'combobox-example-months'),
+  );
+  $form['cascade']['months']['c_month'] = array(
+    '#type' => 'combobox',
+    '#title' => t('Month'),
+    '#options' => $months,
+    '#default_value' => $query_month,
+    '#size' => 12,
+    '#parents' => array('c_month'),
+    '#ajax' => array(
+      'callback' => 'combobox_example_cascade_ajax',
+      'wrapper' => 'combobox-example-weeks',
+    ),
+    '#limit_validation_errors' => array(array('c_year'), array('c_month')),
+  );
+
+  // The weeks: at most five, so a plain row of links rather than a box.
+  $links = array();
+  if ($months && isset($months[$month])) {
+    $day = new DateTime(sprintf('%04d-%02d-01', $year, $month));
+    $day->modify('first friday of this month');
+    while ((int) $day->format('n') == (int) $month) {
+      $date = $day->format('Y-m-d');
+      $attributes = array(
+        'href' => url('admin/config/development/combobox-example', array(
+          'query' => array('year' => $year, 'month' => $month, 'week' => $date),
+        )),
+        'class' => array('combobox-example-week'),
+      );
+      if ($date === $query_week) {
+        $attributes['class'][] = 'active';
+        $attributes['aria-current'] = 'page';
+      }
+      // Not l(): it marks every link to the current path as active, ignoring
+      // the query string, so all the weeks would show as chosen.
+      $links[] = '<a' . backdrop_attributes($attributes) . '>' . check_plain($day->format('D j M')) . '</a>';
+      $day->modify('+7 days');
+    }
+  }
+  $form['cascade']['months']['weeks'] = array(
+    '#type' => 'container',
+    '#attributes' => array(
+      'id' => 'combobox-example-weeks',
+      'class' => array('combobox-example-weeks'),
+    ),
+    'links' => array('#markup' => $links ? implode(' ', $links) : ''),
+    '#attached' => array('css' => array(
+      '.combobox-example-weeks a { margin-right: 1em; } .combobox-example-weeks a.active { font-weight: bold; text-decoration: none; }' => array('type' => 'inline'),
+    )),
+  );
+  if ($query_week !== '') {
+    $form['cascade']['selected'] = array(
+      '#markup' => '<p class="combobox-example-selected">' . t('Filtered by week: @week', array('@week' => format_date(strtotime($query_week), 'custom', 'l j F Y'))) . '</p>',
+    );
+  }
+}
+
+/**
+ * AJAX callback: returns the boxes that depend on the one that changed.
+ *
+ * @param array $form
+ *   The rebuilt form.
+ * @param array $form_state
+ *   The form state.
+ *
+ * @return array
+ *   The Month box and the weeks when the year changed, the weeks when the
+ *   month changed.
+ */
+function combobox_example_cascade_ajax(array $form, array $form_state) {
+  if ($form_state['triggering_element']['#name'] == 'c_month') {
+    return $form['cascade']['months']['weeks'];
+  }
+  return $form['cascade']['months'];
+}
+
+/**
+ * Submit handler: reports the submitted values.
+ *
+ * @param array $form
+ *   The form.
+ * @param array $form_state
+ *   The form state.
+ */
+function combobox_example_form_submit(array $form, array &$form_state) {
+  foreach (array('greeting', 'town', 'year', 'c_year', 'c_month') as $key) {
+    // Brackets rather than quotes, which would be escaped in the page.
+    backdrop_set_message(t('@key = [@value]', array(
+      '@key' => $key,
+      '@value' => $form_state['values'][$key],
+    )));
+  }
+  $form_state['rebuild'] = TRUE;
+}

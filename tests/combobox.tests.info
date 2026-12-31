@@ -1,0 +1,5 @@
+[ComboboxTestCase]
+name = Combobox element
+description = The combobox element completes typed text to the one entry it can mean, on the server.
+group = Combobox
+file = combobox.test

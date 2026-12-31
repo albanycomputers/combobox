@@ -1,0 +1,335 @@
+<?php
+/**
+ * @file
+ * Provides the 'combobox' form element.
+ *
+ * A text box with a list, in the manner of a Visual FoxPro combo box. What is
+ * typed is completed to the one entry it can mean: type "Hel" where the list
+ * holds Hello and Goodbye, press Enter, and the value is Hello, never a new
+ * entry "Hel". The same rule is applied on the server, so the element behaves
+ * correctly without JavaScript.
+ */
+
+/**
+ * Implements hook_element_info().
+ */
+function combobox_element_info() {
+  $types['combobox'] = array(
+    '#input' => TRUE,
+    '#options' => array(),
+    // 'list': the value must be one of the options (VFP's drop-down list).
+    // 'combo': a value not in the list is accepted as new (VFP's drop-down
+    // combo).
+    '#combobox_style' => 'list',
+    '#size' => 30,
+    '#maxlength' => 255,
+    '#value_callback' => 'combobox_value',
+    '#process' => array('combobox_process', 'ajax_process_form'),
+    '#element_validate' => array('combobox_validate'),
+    '#theme' => 'combobox',
+    '#theme_wrappers' => array('form_element'),
+  );
+  return $types;
+}
+
+/**
+ * Implements hook_theme().
+ */
+function combobox_theme() {
+  return array(
+    'combobox' => array(
+      'render element' => 'element',
+    ),
+  );
+}
+
+/**
+ * Implements hook_library_info().
+ */
+function combobox_library_info() {
+  $path = backdrop_get_path('module', 'combobox');
+  $libraries['combobox'] = array(
+    'title' => 'Combobox',
+    // NULL so the files are cache-busted on every cache flush; a fixed
+    // version would leave browsers on the old script until it was bumped.
+    'version' => NULL,
+    'js' => array($path . '/js/combobox.js' => array()),
+    'css' => array($path . '/css/combobox.css' => array()),
+  );
+  return $libraries;
+}
+
+/**
+ * Finds the single option some typed text can mean.
+ *
+ * Deliberately ordered: an exact match wins outright, then a unique
+ * case-insensitive match, then a unique prefix match. Two or more candidates
+ * are ambiguous and are never guessed at. js/combobox.js applies the same
+ * rule, so the browser and the server always agree.
+ *
+ * @param array $options
+ *   Option labels keyed by value, as in a select's #options.
+ * @param string $typed
+ *   What was typed, already trimmed.
+ *
+ * @return array
+ *   Keyed array with 'status': 'match' (with 'key'), 'ambiguous' (with
+ *   'candidates', a list of labels) or 'none'.
+ */
+function combobox_match(array $options, $typed) {
+  $exact = array_keys($options, $typed, TRUE);
+  if (count($exact) == 1) {
+    return array('status' => 'match', 'key' => $exact[0]);
+  }
+
+  $lower = mb_strtolower($typed);
+  $insensitive = array();
+  $prefixed = array();
+  foreach ($options as $key => $label) {
+    $label_lower = mb_strtolower((string) $label);
+    if ($label_lower === $lower) {
+      $insensitive[] = $key;
+    }
+    if ($lower !== '' && mb_strpos($label_lower, $lower) === 0) {
+      $prefixed[] = $key;
+    }
+  }
+  foreach (array($exact, $insensitive, $prefixed) as $keys) {
+    if (count($keys) == 1) {
+      return array('status' => 'match', 'key' => $keys[0]);
+    }
+    if (count($keys) > 1) {
+      $candidates = array();
+      foreach ($keys as $key) {
+        $candidates[] = (string) $options[$key];
+      }
+      return array('status' => 'ambiguous', 'candidates' => $candidates);
+    }
+  }
+  return array('status' => 'none');
+}
+
+/**
+ * Value callback: turns the typed text into the element's value.
+ *
+ * In 'list' style the value is the matched option's key, as a string; in
+ * 'combo' style it is the matched option's label, or the text as typed when
+ * nothing matches. Text matching nothing, or more than one option, is passed
+ * through as typed so combobox_validate() can say what was wrong.
+ *
+ * @param array $element
+ *   The form element.
+ * @param mixed $input
+ *   The submitted text, or FALSE when the form is being built.
+ * @param array $form_state
+ *   The form state.
+ *
+ * @return mixed
+ *   The value, or NULL when building, so that #default_value is used.
+ */
+function combobox_value(array $element, $input = FALSE, array &$form_state = array()) {
+  if ($input === FALSE || $input === NULL) {
+    return NULL;
+  }
+  // A crafted post can send an array. Treat it as empty, as core does for a
+  // text field.
+  if (!is_scalar($input)) {
+    return '';
+  }
+  $typed = trim(str_replace(array("\r", "\n"), '', (string) $input));
+  if ($typed === '') {
+    return '';
+  }
+  $match = combobox_match($element['#options'], $typed);
+  if ($match['status'] != 'match') {
+    return $typed;
+  }
+  if ($element['#combobox_style'] == 'combo') {
+    return (string) $element['#options'][$match['key']];
+  }
+  // PHP makes a numeric option key an integer, and core's required check calls
+  // the integer 0 empty. A string is also what a select element returns.
+  return (string) $match['key'];
+}
+
+/**
+ * Process callback: works out the text to show and attaches the library.
+ *
+ * After a submission the box shows what was typed, completed where it
+ * matched, so a validation error never replaces the operator's text with
+ * something else. Otherwise it shows the label of the current value.
+ *
+ * @param array $element
+ *   The form element.
+ * @param array $form_state
+ *   The form state.
+ *
+ * @return array
+ *   The processed element.
+ */
+function combobox_process(array $element, array &$form_state) {
+  $typed = combobox_typed($element, $form_state);
+  if ($typed !== NULL) {
+    $match = $typed === '' ? array('status' => 'none') : combobox_match($element['#options'], $typed);
+    $element['#combobox_text'] = $match['status'] == 'match' ? (string) $element['#options'][$match['key']] : $typed;
+  }
+  else {
+    $value = isset($element['#value']) ? $element['#value'] : '';
+    if ($element['#combobox_style'] == 'list') {
+      $element['#combobox_text'] = (is_scalar($value) && $value !== '' && isset($element['#options'][$value])) ? (string) $element['#options'][$value] : '';
+    }
+    else {
+      $element['#combobox_text'] = is_scalar($value) ? (string) $value : '';
+    }
+  }
+  // Core validates any element with #options and a value against the option
+  // keys ("Invalid option"), which would refuse a new combo entry and replace
+  // combobox_validate()'s messages. The value callback has already used
+  // #options, so from here on they live under a name core does not check.
+  $element['#combobox_options'] = $element['#options'];
+  unset($element['#options']);
+
+  // Core gives #ajax a default event only for the element types it knows
+  // (ajax_pre_render_element()); for a combobox it gives none, and the #ajax
+  // would silently never fire. js/combobox.js announces 'change' once per
+  // real change, which is the event a cascade wants.
+  if (!empty($element['#ajax'])) {
+    $element['#ajax'] += array(
+      'event' => 'change',
+      // ajax.js disables the triggering element during the request. For a
+      // box the operator types in that loses the keyboard focus - and on Tab
+      // the browser then moves on from nowhere - so keep it enabled.
+      'disable' => FALSE,
+    );
+  }
+
+  // VFP's SelectOnEntry. In list style nobody edits part of an entry, so a
+  // click selects it for typing over; in combo style the text may be edited.
+  if (!isset($element['#select_on_entry'])) {
+    $element['#select_on_entry'] = $element['#combobox_style'] == 'list';
+  }
+
+  // Says that the box can be typed in: with an arrow at the end it is easily
+  // taken for a select list. Set #placeholder, even to '', to override.
+  if (!isset($element['#placeholder'])) {
+    $element['#placeholder'] = $element['#size'] >= 15 ? t('Type or choose') : t('Type…');
+  }
+
+  $element['#attached']['library'][] = array('combobox', 'combobox');
+  return $element;
+}
+
+/**
+ * Validation callback: rejects text that does not identify one option.
+ *
+ * Ambiguous text is rejected in both styles. Accepting it as a new entry
+ * would store the half-typed "Hel" this element exists to prevent.
+ *
+ * @param array $element
+ *   The form element.
+ * @param array $form_state
+ *   The form state.
+ */
+function combobox_validate(array $element, array &$form_state) {
+  $typed = combobox_typed($element, $form_state);
+  if ($typed === NULL || $typed === '') {
+    return;
+  }
+  $match = combobox_match($element['#combobox_options'], $typed);
+  $title = isset($element['#title']) ? $element['#title'] : $element['#name'];
+  if ($match['status'] == 'ambiguous') {
+    $list = implode(', ', array_slice($match['candidates'], 0, 5));
+    if (count($match['candidates']) > 5) {
+      $list .= ', …';
+    }
+    form_error($element, t('%typed could mean more than one entry in %title: @list. Type a little more, or pick one from the list.', array(
+      '%typed' => $typed,
+      '%title' => $title,
+      '@list' => $list,
+    )));
+  }
+  elseif ($match['status'] == 'none' && $element['#combobox_style'] != 'combo') {
+    form_error($element, t('%typed is not one of the entries in %title.', array(
+      '%typed' => $typed,
+      '%title' => $title,
+    )));
+  }
+}
+
+/**
+ * Returns the text submitted for an element, trimmed.
+ *
+ * @param array $element
+ *   The form element.
+ * @param array $form_state
+ *   The form state.
+ *
+ * @return string|null
+ *   The submitted text, or NULL when the form was not submitted with it.
+ */
+function combobox_typed(array $element, array $form_state) {
+  if (empty($form_state['input']) || !empty($element['#disabled'])) {
+    return NULL;
+  }
+  $exists = FALSE;
+  $input = backdrop_array_get_nested_value($form_state['input'], $element['#parents'], $exists);
+  if (!$exists || !is_scalar($input)) {
+    return NULL;
+  }
+  return trim(str_replace(array("\r", "\n"), '', (string) $input));
+}
+
+/**
+ * Returns HTML for a combobox form element.
+ *
+ * A text input with a datalist. The datalist is the list without JavaScript;
+ * js/combobox.js reads its options, removes the browser's own popup and
+ * provides the keyboard-driven list instead.
+ *
+ * @param array $variables
+ *   An associative array containing:
+ *   - element: The element. Properties used: #id, #name, #combobox_text,
+ *     #combobox_options (the #options, moved by combobox_process()),
+ *     #combobox_style, #select_on_entry, #size, #maxlength, #placeholder,
+ *     #attributes.
+ *
+ * @return string
+ *   The HTML.
+ *
+ * @ingroup themeable
+ */
+function theme_combobox(array $variables) {
+  $element = $variables['element'];
+  $list_id = $element['#id'] . '-list';
+
+  $element['#attributes']['type'] = 'text';
+  $element['#attributes']['value'] = isset($element['#combobox_text']) ? $element['#combobox_text'] : '';
+  element_set_attributes($element, array(
+    'id',
+    'name',
+    'size',
+    'maxlength',
+    'placeholder',
+  ));
+  _form_set_class($element, array('form-text', 'combobox-input'));
+  $element['#attributes'] += array(
+    'list' => $list_id,
+    'role' => 'combobox',
+    'aria-autocomplete' => 'list',
+    'aria-expanded' => 'false',
+    'autocomplete' => 'off',
+    'data-combobox-style' => $element['#combobox_style'],
+  );
+  if (!empty($element['#select_on_entry'])) {
+    $element['#attributes']['data-combobox-select'] = '1';
+  }
+
+  $options = '';
+  foreach ($element['#combobox_options'] as $label) {
+    $options .= '<option value="' . check_plain((string) $label) . '"></option>';
+  }
+
+  $input = '<input' . backdrop_attributes($element['#attributes']) . ' />';
+  $datalist = '<datalist id="' . check_plain($list_id) . '">' . $options . '</datalist>';
+  return '<span class="combobox">' . $input . $datalist . '</span>';
+}

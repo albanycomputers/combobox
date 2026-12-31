@@ -1,0 +1,7 @@
+name = Combobox example
+description = A demonstration form for the Combobox element, at admin/config/development/combobox-example.
+package = User interface
+backdrop = 1.x
+type = module
+dependencies[] = combobox
+configure = admin/config/development/combobox-example

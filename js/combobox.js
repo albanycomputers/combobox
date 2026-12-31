@@ -1,0 +1,473 @@
+/**
+ * @file
+ * Keyboard-first behaviour for the combobox form element.
+ *
+ * Keys, after Visual FoxPro and Windows:
+ * - typing narrows the list to entries starting with what is typed and
+ *   highlights the first;
+ * - Down / Up move the highlight (Down opens the list);
+ * - Alt+Down or F4 opens or closes the list; Escape closes it;
+ * - Enter or Tab with the list open takes the highlighted entry;
+ * - otherwise, on Enter or on leaving the box, the text is completed to the
+ *   one entry it can mean, using the same rule as combobox_match() on the
+ *   server.
+ */
+(function comboboxModule($) {
+
+  'use strict';
+
+  Backdrop.combobox = Backdrop.combobox || {};
+
+  /**
+   * Returns the single option some typed text can mean, or null.
+   *
+   * An exact match wins outright, then a unique case-insensitive match, then
+   * a unique prefix match. Ambiguity is never guessed at. Must stay in step
+   * with combobox_match() in combobox.module.
+   *
+   * @param {string[]} all
+   *   The option labels.
+   * @param {string} typed
+   *   What was typed, trimmed.
+   *
+   * @return {string|null}
+   *   The option meant, or null.
+   */
+  Backdrop.combobox.uniqueOption = function uniqueOption(all, typed) {
+    const lower = typed.toLowerCase();
+
+    function isExact(option) {
+      return option === typed;
+    }
+
+    function isSameIgnoringCase(option) {
+      return option.toLowerCase() === lower;
+    }
+
+    function isPrefixed(option) {
+      return lower !== '' && option.toLowerCase().indexOf(lower) === 0;
+    }
+
+    const groups = [
+      all.filter(isExact),
+      all.filter(isSameIgnoringCase),
+      all.filter(isPrefixed)
+    ];
+    for (let i = 0; i < groups.length; i++) {
+      if (groups[i].length === 1) {
+        return groups[i][0];
+      }
+      if (groups[i].length > 1) {
+        return null;
+      }
+    }
+    return null;
+  };
+
+  /**
+   * Sets up one combobox input; called by jQuery with the input as `this`.
+   */
+  function initBox() {
+    new Backdrop.combobox.Box(this);
+    const focus = Backdrop.combobox.focus;
+    const lost = !document.activeElement || document.activeElement === document.body;
+    if (lost && focus && focus.name === this.name && Date.now() - focus.time < 5000) {
+      this.focus();
+      this.setSelectionRange(this.value.length, this.value.length);
+    }
+  }
+
+  /**
+   * Remembers which combobox last had focus, for the restore in initBox().
+   *
+   * @param {FocusEvent} event
+   *   The focusin event.
+   */
+  function rememberFocus(event) {
+    if (event.target.classList && event.target.classList.contains('combobox-input')) {
+      Backdrop.combobox.focus = {name: event.target.name, time: Date.now()};
+    }
+  }
+
+  /**
+   * Returns an option element's value.
+   *
+   * @param {HTMLOptionElement} option
+   *   The option.
+   *
+   * @return {string}
+   *   Its value.
+   */
+  function optionValue(option) {
+    return option.value;
+  }
+
+  /**
+   * Keeps focus in the input while an entry or the arrow is pressed.
+   *
+   * Otherwise blur would close the list before the click lands.
+   *
+   * @param {MouseEvent} event
+   *   The mousedown event.
+   */
+  function keepFocus(event) {
+    event.preventDefault();
+  }
+
+  /**
+   * Behaviour: turns each combobox input into a keyboard-driven list.
+   *
+   * Also puts the cursor back after an AJAX replace. A cascade (Year, then
+   * Month) replaces the dependent boxes, and the operator has usually just
+   * tabbed into one of them; core's ajax.js does not restore focus, so the
+   * keyboard would be left on the page body.
+   */
+  Backdrop.behaviors.combobox = {
+    attach: function attach(context) {
+      $('input.combobox-input', context).once('combobox', initBox);
+    }
+  };
+
+  document.addEventListener('focusin', rememberFocus);
+
+  /**
+   * One combo box: its input, its options and its list.
+   *
+   * @param {HTMLInputElement} input
+   *   The text input rendered by theme_combobox().
+   */
+  Backdrop.combobox.Box = function Box(input) {
+    const datalist = document.getElementById(input.getAttribute('list'));
+    this.input = input;
+    this.options = datalist ? Array.from(datalist.querySelectorAll('option'), optionValue) : [];
+    this.shown = [];
+    this.active = -1;
+    // The value last announced with a 'change' event.
+    this.announced = input.value;
+
+    // Our list replaces the browser's datalist popup.
+    input.removeAttribute('list');
+
+    this.listbox = document.createElement('ul');
+    this.listbox.id = input.id + '-listbox';
+    this.listbox.className = 'combobox-listbox';
+    this.listbox.setAttribute('role', 'listbox');
+    this.listbox.hidden = true;
+    input.parentNode.appendChild(this.listbox);
+    input.setAttribute('aria-controls', this.listbox.id);
+
+    // Screen readers name the list after the box's own label.
+    if (input.labels && input.labels.length) {
+      const label = input.labels[0];
+      label.id = label.id || input.id + '-label';
+      this.listbox.setAttribute('aria-labelledby', label.id);
+    }
+    else if (input.hasAttribute('aria-label')) {
+      this.listbox.setAttribute('aria-label', input.getAttribute('aria-label'));
+    }
+
+    // The drop-down arrow, for the mouse: opens the whole list, as a select
+    // does. Not a Tab stop (as in VFP), so the keyboard path is unchanged,
+    // and it does not take focus from the box when pressed.
+    this.toggle = document.createElement('button');
+    this.toggle.type = 'button';
+    this.toggle.className = 'combobox-toggle';
+    this.toggle.tabIndex = -1;
+    this.toggle.setAttribute('aria-label', Backdrop.t('Show list'));
+    this.toggle.setAttribute('aria-controls', this.listbox.id);
+    input.parentNode.insertBefore(this.toggle, this.listbox);
+    input.parentNode.classList.add('combobox-has-toggle');
+
+    const box = this;
+    let justFocused = false;
+
+    // With #select_on_entry, entering the box selects its text, so typing
+    // replaces the old entry rather than adding to it.
+    function onFocus() {
+      justFocused = true;
+      input.select();
+    }
+
+    // The click that gave the box focus then places the cursor, which undoes
+    // the selection. A later click places the cursor as usual.
+    function onClick() {
+      if (justFocused && input.selectionStart === input.selectionEnd) {
+        input.select();
+      }
+      justFocused = false;
+    }
+
+    // The browser's own 'change' on leaving the box: complete the text first,
+    // then let it through only if it is news.
+    function onChange(event) {
+      box.complete();
+      if (input.value === box.announced) {
+        event.stopImmediatePropagation();
+        return;
+      }
+      box.announced = input.value;
+    }
+
+    function onInput() {
+      justFocused = false;
+      box.onInput();
+    }
+
+    function onKeydown(event) {
+      box.onKeydown(event);
+    }
+
+    function onBlur() {
+      box.close();
+      box.complete();
+    }
+
+    function onToggleClick() {
+      if (input.disabled || input.readOnly) {
+        return;
+      }
+      if (document.activeElement !== input) {
+        input.focus();
+      }
+      if (box.listbox.hidden) {
+        box.openAll();
+      }
+      else {
+        box.close();
+      }
+    }
+
+    function onListClick(event) {
+      const item = event.target.closest('[role="option"]');
+      if (item) {
+        box.choose(parseInt(item.getAttribute('data-index'), 10));
+      }
+    }
+
+    // The capture phase, so it runs before jQuery's (and so #ajax's) handlers
+    // and can stop a second 'change' for a value choose() already announced.
+    input.addEventListener('change', onChange, true);
+    if (input.hasAttribute('data-combobox-select')) {
+      input.addEventListener('focus', onFocus);
+      input.addEventListener('click', onClick);
+    }
+    input.addEventListener('input', onInput);
+    input.addEventListener('keydown', onKeydown);
+    input.addEventListener('blur', onBlur);
+    this.listbox.addEventListener('mousedown', keepFocus);
+    this.listbox.addEventListener('click', onListClick);
+    this.toggle.addEventListener('mousedown', keepFocus);
+    this.toggle.addEventListener('click', onToggleClick);
+  };
+
+  Backdrop.combobox.Box.prototype = {
+
+    /**
+     * Narrows the list to what has been typed and highlights the first.
+     */
+    onInput: function onInput() {
+      const lower = this.input.value.trim().toLowerCase();
+
+      function startsWithTyped(option) {
+        return option.toLowerCase().indexOf(lower) === 0;
+      }
+
+      const shown = this.options.filter(startsWithTyped);
+      if (lower === '' || !shown.length) {
+        this.close();
+        return;
+      }
+      this.open(shown, 0);
+    },
+
+    /**
+     * Handles the combo box keys.
+     *
+     * @param {KeyboardEvent} event
+     *   The keydown event.
+     */
+    onKeydown: function onKeydown(event) {
+      // These keys belong to the input method while it composes a character.
+      if (event.isComposing) {
+        return;
+      }
+
+      const isOpen = !this.listbox.hidden;
+      const toggle = (event.key === 'ArrowDown' && event.altKey) || event.key === 'F4';
+
+      if (toggle) {
+        event.preventDefault();
+        if (isOpen) {
+          this.close();
+        }
+        else {
+          this.openAll();
+        }
+        return;
+      }
+
+      switch (event.key) {
+        case 'ArrowDown':
+          event.preventDefault();
+          if (!isOpen) {
+            this.openAll();
+          }
+          else {
+            this.highlight(Math.min(this.active + 1, this.shown.length - 1));
+          }
+          break;
+
+        case 'ArrowUp':
+          if (isOpen) {
+            event.preventDefault();
+            this.highlight(Math.max(this.active - 1, 0));
+          }
+          break;
+
+        case 'Escape':
+          if (isOpen) {
+            event.preventDefault();
+            this.close();
+          }
+          break;
+
+        case 'Enter':
+          if (isOpen && this.active >= 0) {
+            // Take the highlighted entry; do not submit the form.
+            event.preventDefault();
+            this.choose(this.active);
+          }
+          else {
+            // Settle the value before the form is submitted.
+            this.complete();
+          }
+          break;
+
+        case 'Tab':
+          if (isOpen && this.active >= 0) {
+            this.choose(this.active);
+          }
+          break;
+      }
+    },
+
+    /**
+     * Opens the whole list, highlighting the current value if it is listed.
+     */
+    openAll: function openAll() {
+      const current = this.options.indexOf(this.input.value);
+      this.open(this.options.slice(), current >= 0 ? current : 0);
+    },
+
+    /**
+     * Shows a set of options with one highlighted.
+     *
+     * @param {string[]} shown
+     *   The options to list.
+     * @param {number} active
+     *   The index to highlight.
+     */
+    open: function open(shown, active) {
+      const listbox = this.listbox;
+
+      function addItem(label, i) {
+        const item = document.createElement('li');
+        item.id = listbox.id + '-' + i;
+        item.setAttribute('role', 'option');
+        item.setAttribute('data-index', i);
+        item.textContent = label;
+        listbox.appendChild(item);
+      }
+
+      this.shown = shown;
+      listbox.innerHTML = '';
+      shown.forEach(addItem);
+      this.listbox.hidden = !shown.length;
+      this.input.setAttribute('aria-expanded', shown.length ? 'true' : 'false');
+      this.highlight(shown.length ? active : -1);
+    },
+
+    /**
+     * Closes the list.
+     */
+    close: function close() {
+      this.listbox.hidden = true;
+      this.input.setAttribute('aria-expanded', 'false');
+      this.input.removeAttribute('aria-activedescendant');
+      this.active = -1;
+    },
+
+    /**
+     * Highlights one listed option.
+     *
+     * @param {number} index
+     *   Index into the shown options, or -1 for none.
+     */
+    highlight: function highlight(index) {
+      const items = this.listbox.children;
+      for (let i = 0; i < items.length; i++) {
+        const on = i === index;
+        items[i].classList.toggle('is-active', on);
+        items[i].setAttribute('aria-selected', on ? 'true' : 'false');
+      }
+      this.active = index;
+      if (index >= 0 && items[index]) {
+        this.input.setAttribute('aria-activedescendant', items[index].id);
+        items[index].scrollIntoView({block: 'nearest'});
+      }
+      else {
+        this.input.removeAttribute('aria-activedescendant');
+      }
+    },
+
+    /**
+     * Takes one listed option as the value.
+     *
+     * @param {number} index
+     *   Index into the shown options.
+     */
+    choose: function choose(index) {
+      if (index < 0 || index >= this.shown.length) {
+        return;
+      }
+      this.setValue(this.shown[index]);
+      this.close();
+    },
+
+    /**
+     * Completes the typed text to the one option it can mean, if any.
+     *
+     * Text matching nothing, or several options, is left as typed: the server
+     * accepts it as new (combo style) or says what is wrong.
+     */
+    complete: function complete() {
+      const typed = this.input.value.trim();
+      if (typed === '') {
+        return;
+      }
+      const match = Backdrop.combobox.uniqueOption(this.options, typed);
+      if (match !== null) {
+        this.setValue(match);
+      }
+    },
+
+    /**
+     * Sets the input's text, announcing a change when it is news.
+     *
+     * Compared with the last announced value, not the current text: typing
+     * "1996" and pressing Enter must still announce 1996, so that a cascade
+     * updates straight away rather than when the box is left.
+     *
+     * @param {string} value
+     *   The new text.
+     */
+    setValue: function setValue(value) {
+      this.input.value = value;
+      if (value !== this.announced) {
+        this.announced = value;
+        $(this.input).trigger('change');
+      }
+    }
+  };
+
+})(jQuery);

@@ -1,0 +1,77 @@
+/**
+ * @file
+ * The combobox list. System colours keep it legible in any theme.
+ */
+.combobox {
+  position: relative;
+  display: inline-block;
+}
+/* A separate button at the right-hand end, divided from the text, so the box
+   reads as one to type in with a list attached, not as a select list. */
+.combobox-has-toggle .combobox-input {
+  padding-right: 2.4em;
+}
+.combobox-toggle {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  bottom: 1px;
+  width: 2em;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid GrayText;
+  border-radius: 0;
+  background: ButtonFace;
+  color: ButtonText;
+  cursor: pointer;
+}
+.combobox-toggle::before {
+  content: "";
+  display: block;
+  margin: 0 auto;
+  width: 0.7em;
+  height: 0.5em;
+  background: ButtonText;
+  clip-path: polygon(0 0, 100% 0, 50% 100%);
+  /* Otherwise high-contrast modes repaint the arrow as the background. */
+  forced-color-adjust: none;
+}
+.combobox-toggle:hover {
+  background: Highlight;
+}
+.combobox-toggle:hover::before {
+  background: HighlightText;
+}
+.combobox-listbox {
+  position: absolute;
+  z-index: 100;
+  top: 100%;
+  left: 0;
+  min-width: 100%;
+  max-height: 16em;
+  overflow-y: auto;
+  margin: 3px 0 0;
+  padding: 0.3em 0;
+  list-style: none;
+  background: Field;
+  color: FieldText;
+  border: 1px solid GrayText;
+  border-radius: 6px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+}
+.combobox-listbox[hidden] {
+  display: none;
+}
+.combobox-listbox [role="option"] {
+  margin: 0;
+  padding: 0.35em 0.8em;
+  cursor: default;
+  white-space: nowrap;
+}
+.combobox-listbox [role="option"].is-active {
+  background: Highlight;
+  color: HighlightText;
+  /* Otherwise high-contrast modes put a light panel behind the light text. */
+  forced-color-adjust: none;
+}

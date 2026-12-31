@@ -1,0 +1,221 @@
+<?php
+/**
+ * @file
+ * Tests for the combobox form element.
+ */
+
+/**
+ * Tests the server-side matching of the combobox element.
+ *
+ * These post the form as a browser without JavaScript would, so they prove
+ * the rule holds even when js/combobox.js never runs.
+ */
+class ComboboxTestCase extends BackdropWebTestCase {
+
+  /**
+   * The minimal profile: nothing here needs the standard site.
+   *
+   * @var string
+   */
+  protected $profile = 'testing';
+
+  /**
+   * {@inheritdoc}
+   */
+  protected function setUp() {
+    parent::setUp(array('combobox', 'combobox_example'));
+    $this->backdropLogin($this->backdropCreateUser(array('administer site configuration')));
+  }
+
+  /**
+   * Posts the example form.
+   *
+   * @param array $edit
+   *   Values keyed by element name.
+   */
+  protected function postExample(array $edit) {
+    $this->backdropPost('admin/config/development/combobox-example', $edit, t('Show values'));
+  }
+
+  /**
+   * Asserts that typed text matches one option.
+   *
+   * @param array $options
+   *   Option labels keyed by value.
+   * @param string $typed
+   *   The typed text.
+   * @param string|int $key
+   *   The key it should match.
+   * @param string $message
+   *   The assertion message.
+   */
+  protected function assertMatch(array $options, $typed, $key, $message) {
+    $expected = array('status' => 'match', 'key' => $key);
+    $this->assertEqual(combobox_match($options, $typed), $expected, $message);
+  }
+
+  /**
+   * Submits the test form in code and returns its values.
+   *
+   * @param mixed $input
+   *   The submitted input for the box.
+   * @param string $style
+   *   The combobox style.
+   * @param bool $required
+   *   Whether the box is required.
+   *
+   * @return array
+   *   Keyed array with 'value' and 'errors'.
+   */
+  protected function submitBox($input, $style, $required) {
+    form_clear_error();
+    $form_state = array(
+      'values' => array('box' => $input),
+      'build_info' => array('args' => array($style, $required)),
+    );
+    backdrop_form_submit('combobox_test_form', $form_state);
+    $errors = form_get_errors();
+    form_clear_error();
+    return array(
+      'value' => $form_state['values']['box'],
+      'errors' => $errors ? $errors : array(),
+    );
+  }
+
+  /**
+   * The matching function itself, case by case.
+   */
+  public function testMatch() {
+    $options = array(
+      'hello' => 'Hello',
+      'goodbye' => 'Goodbye',
+      'hi' => 'Hi there',
+    );
+    $this->assertMatch($options, 'Hello', 'hello', 'Exact match.');
+    $this->assertMatch($options, 'goodbye', 'goodbye', 'Case-insensitive match.');
+    $this->assertMatch($options, 'Hel', 'hello', 'Unique prefix completes.');
+    $result = combobox_match($options, 'H');
+    $this->assertEqual($result['status'], 'ambiguous', 'Two prefix matches are ambiguous.');
+    $this->assertEqual(combobox_match($options, 'Xyz'), array('status' => 'none'), 'No match.');
+
+    $towns = backdrop_map_assoc(array('Rotherham', 'Rothwell'));
+    $this->assertEqual(combobox_match($towns, 'Roth')['status'], 'ambiguous', 'Roth could be either town.');
+    $this->assertMatch($towns, 'Rothe', 'Rotherham', 'Rothe can only be Rotherham.');
+
+    $years = backdrop_map_assoc(range(2026, 1952));
+    $this->assertMatch($years, '1996', 1996, 'Integer labels match typed digits.');
+    $this->assertEqual(combobox_match($years, '19')['status'], 'ambiguous', 'A partial year is ambiguous.');
+  }
+
+  /**
+   * List style: "Hel" is Hello, never a new entry.
+   */
+  public function testListStyle() {
+    $this->postExample(array('greeting' => 'Hel'));
+    $this->assertText('greeting = [hello]', 'Hel is stored as the key of Hello.');
+
+    $this->postExample(array('greeting' => 'H'));
+    $this->assertText('could mean more than one entry', 'Ambiguous text is refused.');
+
+    $this->postExample(array('greeting' => 'Howdy'));
+    $this->assertText('is not one of the entries', 'Text matching nothing is refused.');
+    $this->assertFieldByName('greeting', 'Howdy', 'The typed text is kept for correction.');
+
+    $this->postExample(array('greeting' => ''));
+    $this->assertText('greeting = []', 'An empty optional box is allowed.');
+  }
+
+  /**
+   * Combo style: completes like a list, accepts a genuinely new entry.
+   */
+  public function testComboStyle() {
+    $this->postExample(array('town' => 'rothe'));
+    $this->assertText('town = [Rotherham]', 'rothe completes to Rotherham.');
+
+    $this->postExample(array('town' => 'Roth'));
+    $this->assertText('could mean more than one entry', 'Roth is refused, not added as a new town.');
+
+    $this->postExample(array('town' => 'Mexborough'));
+    $this->assertText('town = [Mexborough]', 'A town not in the list is accepted.');
+  }
+
+  /**
+   * An option whose key is 0 is a choice, not an empty box.
+   */
+  public function testZeroKey() {
+    $result = $this->submitBox('None', 'list', TRUE);
+    $this->assertIdentical($result['errors'], array(), 'Key 0 satisfies a required box.');
+    $this->assertIdentical($result['value'], '0', 'Key 0 is returned as a string.');
+
+    $result = $this->submitBox('', 'list', TRUE);
+    $this->assertTrue(isset($result['errors']['box']), 'An empty required box is still refused.');
+  }
+
+  /**
+   * A crafted post sending an array is treated as empty.
+   */
+  public function testArrayInput() {
+    foreach (array('list', 'combo') as $style) {
+      $result = $this->submitBox(array('x' => 'None'), $style, FALSE);
+      $this->assertIdentical($result['value'], '', "An array is not stored as text ($style).");
+
+      $result = $this->submitBox(array('x' => 'None'), $style, TRUE);
+      $this->assertTrue(isset($result['errors']['box']), "An array does not satisfy a required box ($style).");
+    }
+  }
+
+  /**
+   * The example page ignores nonsense in its query string.
+   */
+  public function testExampleQuery() {
+    $path = 'admin/config/development/combobox-example';
+    $queries = array(
+      array('year' => '99999999', 'month' => '1'),
+      array('week' => '2024-99-99'),
+      array('year' => array('1'), 'month' => array('1'), 'week' => array('1')),
+    );
+    foreach ($queries as $query) {
+      $this->backdropGet($path, array('query' => $query));
+      $this->assertResponse(200, 'A bad query string is ignored.');
+      $this->assertNoText('Filtered by week', 'No filter is applied.');
+    }
+  }
+
+  /**
+   * The default value shows its label.
+   */
+  public function testDefault() {
+    $this->backdropGet('admin/config/development/combobox-example');
+    $this->assertFieldByName('greeting', 'Goodbye', 'The default key is shown as its label.');
+    $this->assertFieldByXPath('//input[@name="town" and @placeholder="Type or choose"]', NULL, 'An empty box says it can be typed in.');
+    $this->assertFieldByXPath('//input[@name="greeting" and @data-combobox-select]', NULL, 'List style selects its text on entry.');
+    $this->assertFieldByXPath('//input[@name="town" and not(@data-combobox-select)]', NULL, 'Combo style leaves the cursor where it is put.');
+  }
+
+}
+
+/**
+ * Form builder: one combobox with an option whose key is 0.
+ *
+ * @param array $form
+ *   The form.
+ * @param array $form_state
+ *   The form state.
+ * @param string $style
+ *   The combobox style.
+ * @param bool $required
+ *   Whether the box is required.
+ *
+ * @return array
+ *   The form.
+ */
+function combobox_test_form(array $form, array &$form_state, $style, $required) {
+  $form['box'] = array(
+    '#type' => 'combobox',
+    '#title' => 'Box',
+    '#combobox_style' => $style,
+    '#options' => array(0 => 'None', 1 => 'Some'),
+    '#required' => $required,
+  );
+  return $form;
+}
